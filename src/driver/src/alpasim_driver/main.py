@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 import pickle
 import queue
 import socket
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -65,7 +67,6 @@ from .models.base import (
     ModelPrediction,
     PredictionInput,
 )
-from .models.manual_model import ManualModel
 from .navigation import determine_command_from_route
 from .rectification import (
     FthetaToPinholeRectifier,
@@ -153,6 +154,22 @@ def _rig_est_waypoints_to_local_trajectory(
 _SENTINEL_JOB = object()
 
 
+def inference_text(metrics: dict[str, Any] | None) -> str | None:
+    """One-line policy timing and GPU memory summary for rollout logs."""
+    if not metrics:
+        return None
+    seconds = metrics.get("predict_s", metrics.get("batch_inference_s"))
+    parts = [] if seconds is None else [f"policy {seconds:.2f} s"]
+    if metrics.get("sampling_s") is not None:
+        parts.append(f"sampling {metrics['sampling_s']:.2f} s")
+    if metrics.get("peak_allocated_gib") is not None:
+        memory = f"peak GPU {metrics['peak_allocated_gib']:.1f} GiB allocated"
+        if metrics.get("peak_reserved_gib") is not None:
+            memory += f" / {metrics['peak_reserved_gib']:.1f} reserved"
+        parts.append(memory)
+    return " | ".join(parts) or None
+
+
 @dataclass
 class DriveJob:
     """Unit of work processed by the background inference worker."""
@@ -215,6 +232,22 @@ class Session:
             Camera count validation is now handled by the model's __init__
             which raises ValueError if the camera count doesn't match.
         """
+        # RouteConfig uses legacy right/left/straight codes, not DriveCommand values.
+        command_codes = {
+            0: DriveCommand.RIGHT,
+            1: DriveCommand.LEFT,
+            2: DriveCommand.STRAIGHT,
+        }
+        default_command = cfg.route.default_command
+        if (
+            not isinstance(default_command, int)
+            or isinstance(default_command, bool)
+            or default_command not in command_codes
+        ):
+            raise ValueError(
+                "route.default_command must be 0 (right), 1 (left), or 2 (straight)"
+            )
+
         debug_scene_id = (
             request.debug_info.scene_id
             if request.debug_info is not None
@@ -274,6 +307,7 @@ class Session:
             seed=request.random_seed,
             debug_scene_id=debug_scene_id,
             frame_caches=frame_caches,
+            current_command=command_codes[default_command],
             rectification_cfg=cfg.rectification,
             rectification_camera_specs={
                 logical_id: camera_specs[logical_id]
@@ -708,9 +742,11 @@ class EgoDriverService(EgodriverServiceServicer):
         which models can override for GPU-level batching.
         """
         inputs = []
+        decision_indices = []
         for job in batch:
             speed, acceleration = self._get_speed_and_acceleration(job.session)
             inference_seed = job.session.seed + job.session.inference_count
+            decision_indices.append(job.session.inference_count)
             job.session.inference_count += 1
             camera_images = self._prepare_camera_images(job.session)
             self._warn_once_if_frames_trail_request(job, camera_images)
@@ -727,14 +763,45 @@ class EgoDriverService(EgodriverServiceServicer):
                 )
             )
 
+        started = time.perf_counter()
         predictions = self._model.predict_batch(inputs)
+        batch_inference_s = time.perf_counter() - started
 
-        for job, prediction in zip(batch, predictions, strict=True):
+        for job, prediction, index in zip(
+            batch, predictions, decision_indices, strict=True
+        ):
             # Carry the plan into the next inference of this session so the model
             # can keep its trajectory choice consistent across planning cycles.
             job.session.last_selected_plan = prediction.selected_plan
+            prediction.inference_metrics = {
+                "batch_inference_s": round(batch_inference_s, 4),
+                **(prediction.inference_metrics or {}),
+            }
+            self._record_inference(job, index, len(batch), prediction)
 
         return predictions
+
+    def _record_inference(
+        self,
+        job: DriveJob,
+        decision_index: int,
+        batch_size: int,
+        prediction: ModelPrediction,
+    ) -> None:
+        """Append one decision's timing and model metrics to a JSONL file."""
+        if not self._cfg.output_dir:
+            return
+        record = {
+            "session_uuid": job.session.uuid,
+            "scene_id": job.session.debug_scene_id,
+            "decision_index": decision_index,
+            "decision_timestamp_us": job.timestamp_us,
+            "batch_size": batch_size,
+            **(prediction.inference_metrics or {}),
+        }
+        path = os.path.join(self._cfg.output_dir, "inference-metrics.jsonl")
+        with open(path, "a", encoding="utf-8") as metrics:
+            metrics.write(json.dumps(record) + "\n")
 
     def _warn_once_if_frames_trail_request(
         self, job: DriveJob, camera_images: CameraImages
@@ -996,6 +1063,8 @@ class EgoDriverService(EgodriverServiceServicer):
             "num_poses": len(session.poses),
             "trajectory_points": len(alpasim_traj.poses),
             "reasoning_text": reasoning_text,
+            "navigation_text": prediction.navigation_text,
+            "inference_text": inference_text(prediction.inference_metrics),
         }
         debug_info = DriveResponse.DebugInfo(
             unstructured_debug_info=pickle.dumps(debug_data),
@@ -1204,6 +1273,8 @@ def main(hydra_cfg: DriverConfig) -> None:
     # thread. This is required on macOS (Cocoa), and we use the same approach
     # on Linux for consistency and simpler maintenance.
     if cfg.model.model_type == "manual":
+        from .models.manual_model import ManualModel
+
         logger.info("Starting gRPC server in background thread (GUI mode)")
 
         ready_event = threading.Event()

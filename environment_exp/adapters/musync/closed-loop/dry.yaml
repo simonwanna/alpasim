@@ -1,0 +1,4 @@
+# muSync-GS vehicle in closed loop, dry road (paper's surface model and Table S4 vehicle).
+dynamics:
+  model: alpasim_vehicle:MuSyncVehicleModel
+  parameters: {}

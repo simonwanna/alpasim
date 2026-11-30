@@ -1,0 +1,5 @@
+# Assumed test value, not a measured dry-road calibration.
+dynamics:
+  model: alpasim_controller.grip_vehicle_model:GripVehicleModel
+  parameters:
+    grip_coefficient: 0.9

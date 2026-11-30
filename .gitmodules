@@ -1,0 +1,6 @@
+[submodule "environment_exp/third_party/omnire"]
+	path = environment_exp/third_party/omnire
+	url = https://github.com/ziyc/drivestudio.git
+[submodule "environment_exp/third_party/weatheredit"]
+	path = environment_exp/third_party/weatheredit
+	url = https://github.com/Jumponthemoon/WeatherEdit.git

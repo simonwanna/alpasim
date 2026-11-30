@@ -1,0 +1,5 @@
+# muSync-GS vehicle in closed loop, rain-10 road (paper's surface model and Table S4 vehicle).
+dynamics:
+  model: alpasim_vehicle:MuSyncVehicleModel
+  parameters:
+    rain_mm_h: 10.0

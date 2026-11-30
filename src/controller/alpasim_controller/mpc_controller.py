@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 import numpy as np
+from alpasim_controller.dynamics import DynamicsConfig
 from alpasim_utils.geometry import Trajectory
 
 # Module-level defaults — single source of truth for ControllerConfig and MPC subclasses.
@@ -85,6 +86,15 @@ class ControllerOutput:
 
 
 @dataclass
+class ScriptedControlConfig:
+    """Explicit opt-in fixed actuator inputs for physics sensitivity tests."""
+
+    enabled: bool = False
+    steering_angle_rad: float = 0.2
+    acceleration_mps2: float = -9.0
+
+
+@dataclass
 class ControllerConfig:
     """Top-level controller configuration loaded from YAML."""
 
@@ -92,6 +102,8 @@ class ControllerConfig:
     n_horizon: int = DEFAULT_N_HORIZON
     dt_mpc: float = DEFAULT_DT_MPC
     gains: MPCGains = field(default_factory=MPCGains)
+    dynamics: DynamicsConfig = field(default_factory=DynamicsConfig)
+    scripted: ScriptedControlConfig = field(default_factory=ScriptedControlConfig)
 
 
 class MPCController(ABC):

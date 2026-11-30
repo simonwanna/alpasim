@@ -17,13 +17,21 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from typing import Any
 
 import numpy as np
 import torch
 from alpamayo2_super import helper
+from alpamayo2_super.config import Alpamayo2SuperConfig
 from alpamayo2_super.models.alpamayo2_super import Alpamayo2Super
 
+from ..alpamayo2_inputs import (
+    JUNCTION_MANEUVERS,
+    junction_instruction,
+    junction_offsets,
+    prepare_navigation_inputs,
+)
 from ..schema import ModelConfig
 from .alpamayo_base import (
     CAMERA_NAME_TO_INDEX,
@@ -31,6 +39,7 @@ from .alpamayo_base import (
     _validate_ego_history_span,
     build_ego_history,
     configure_deterministic_runtime,
+    route_in_rig_at_t0,
 )
 from .base import (
     BaseTrajectoryModel,
@@ -40,6 +49,7 @@ from .base import (
     ModelPrediction,
     PredictionInput,
 )
+from .nav_text import route_to_nav_text
 from .trajectory_selection import (
     TrajectorySelectionStrategy,
     plan_in_local_frame,
@@ -79,12 +89,6 @@ class Alpamayo2Model(BaseTrajectoryModel):
                 f"and cannot resample, but output_frequency_hz is "
                 f"{output_frequency_hz}."
             )
-        if model_cfg.cfg_guidance_weight is not None:
-            raise ValueError(
-                "Alpamayo2Model navigation CFG is not available through the standard "
-                "driver API. The upstream implementation requires explicit two-GPU "
-                "VLM/expert placement and paired guided/unguided KV caches."
-            )
         selection = model_cfg.trajectory_selection
         return cls(
             checkpoint_path=model_cfg.checkpoint_path,
@@ -92,6 +96,12 @@ class Alpamayo2Model(BaseTrajectoryModel):
             camera_ids=camera_ids,
             context_length=context_length or cls.DEFAULT_CONTEXT_LENGTH,
             force_determinism=model_cfg.force_determinism,
+            navigation_instruction=model_cfg.navigation_instruction,
+            navigation_junction_xy=model_cfg.navigation_junction_xy,
+            navigation_maneuver=model_cfg.navigation_maneuver,
+            navigation_from_route=model_cfg.navigation_from_route,
+            cfg_guidance_weight=model_cfg.cfg_guidance_weight,
+            sampling_seed=model_cfg.sampling_seed,
             num_traj_samples=model_cfg.num_trajectory_samples,
             trajectory_candidate_microbatch_size=(
                 model_cfg.trajectory_candidate_microbatch_size
@@ -118,6 +128,12 @@ class Alpamayo2Model(BaseTrajectoryModel):
         ),
         max_num_distance_points: int = 64,
         skip_first_n_distance_points: int = 0,
+        navigation_instruction: str | None = None,
+        navigation_junction_xy: list[float] | None = None,
+        navigation_maneuver: str | None = None,
+        navigation_from_route: bool = False,
+        cfg_guidance_weight: float | None = None,
+        sampling_seed: int | None = None,
     ):
         """Initialize Alpamayo 2 Super model.
 
@@ -142,7 +158,71 @@ class Alpamayo2Model(BaseTrajectoryModel):
                 average.
             skip_first_n_distance_points: Leading waypoints excluded from the
                 selection distance average.
+            navigation_instruction: Optional fixed navigation prompt.
+            navigation_junction_xy: Junction point in the local frame; each
+                prediction words ``navigation_maneuver`` with its distance.
+            navigation_maneuver: ``left``, ``straight`` or ``right`` at the
+                junction.
+            navigation_from_route: Word the submitted route at every
+                prediction with Alpamayo 1.5's route classifier; a prediction
+                without a route fails.
+            cfg_guidance_weight: Navigation CFG weight for the expert; unset
+                runs the ordinary single-prompt path.
+            sampling_seed: Seed prediction k with ``sampling_seed + k``
+                without forcing deterministic kernels.
         """
+        if navigation_instruction is not None and (
+            not isinstance(navigation_instruction, str)
+            or not navigation_instruction.strip()
+        ):
+            raise ValueError("Navigation instruction must be nonempty text")
+        self._navigation_instruction = navigation_instruction
+        if (navigation_junction_xy is None) != (navigation_maneuver is None):
+            raise ValueError("Navigation junction and maneuver must be set together")
+        if navigation_junction_xy is not None:
+            if navigation_instruction is not None:
+                raise ValueError(
+                    "Use either a fixed navigation instruction or a junction"
+                )
+            if navigation_maneuver not in JUNCTION_MANEUVERS:
+                raise ValueError(
+                    f"Navigation maneuver must be one of {JUNCTION_MANEUVERS}"
+                )
+            if len(navigation_junction_xy) != 2 or not all(
+                math.isfinite(float(v)) for v in navigation_junction_xy
+            ):
+                raise ValueError("Navigation junction must be finite (x, y)")
+            navigation_junction_xy = [float(v) for v in navigation_junction_xy]
+        self._navigation_junction_xy = navigation_junction_xy
+        self._navigation_maneuver = navigation_maneuver
+        if navigation_from_route and (
+            navigation_instruction is not None or navigation_junction_xy is not None
+        ):
+            raise ValueError(
+                "Use one navigation source: route, fixed instruction or junction"
+            )
+        self._navigation_from_route = bool(navigation_from_route)
+        if cfg_guidance_weight is not None:
+            if not math.isfinite(cfg_guidance_weight) or cfg_guidance_weight <= 0:
+                raise ValueError("CFG guidance weight must be finite and positive")
+            if (
+                navigation_instruction is None
+                and navigation_junction_xy is None
+                and not navigation_from_route
+            ):
+                raise ValueError(
+                    "Navigation CFG needs an instruction, junction or route"
+                )
+            if num_traj_samples != 1:
+                raise ValueError("Navigation CFG samples one trajectory")
+        self._cfg_guidance_weight = cfg_guidance_weight
+        if sampling_seed is not None and (sampling_seed < 0 or force_determinism):
+            raise ValueError(
+                "sampling_seed must be nonnegative and not combined with "
+                "force_determinism"
+            )
+        self._sampling_seed = sampling_seed
+        self._prediction_count = 0
         if context_length < 1:
             raise ValueError(
                 f"context_length must be at least 1, got {context_length}."
@@ -199,10 +279,15 @@ class Alpamayo2Model(BaseTrajectoryModel):
         load_kwargs: dict = {}
         if os.path.isdir(os.path.expanduser(checkpoint_path)):
             load_kwargs["local_files_only"] = True
+        config = Alpamayo2SuperConfig.from_pretrained(checkpoint_path, **load_kwargs)
+        config.vlm_config._attn_implementation = "sdpa"
+        config.expert_config.llm_config._attn_implementation = "sdpa"
         self._model = Alpamayo2Super.from_pretrained(
             checkpoint_path,
+            config=config,
             dtype=self.DTYPE,
             device_map=str(device),
+            attn_implementation="sdpa",
             **load_kwargs,
         )
         self._model.eval()
@@ -266,8 +351,8 @@ class Alpamayo2Model(BaseTrajectoryModel):
         """Alpamayo 2 Super reasons about navigation from context.
 
         The released inference path takes no discrete command; route intent, when
-        used, is supplied as free-form language. This wrapper runs the plain
-        (no-route) path, so the canonical command is unused.
+        used, is supplied as free-form language. This wrapper can use a configured
+        navigation instruction; the canonical discrete command is unused.
         """
         return None
 
@@ -310,10 +395,25 @@ class Alpamayo2Model(BaseTrajectoryModel):
 
     def predict(self, prediction_input: PredictionInput) -> ModelPrediction:
         """Generate a single trajectory prediction from cameras and ego history."""
-        if self._force_determinism:
-            torch.manual_seed(prediction_input.inference_seed)
+        started = time.perf_counter()
+        cuda = self._device.type == "cuda"
+        if cuda:
+            # Per-decision peaks; the resident weights are still included.
+            torch.cuda.reset_peak_memory_stats(self._device)
+        seed = (
+            prediction_input.inference_seed
+            if self._force_determinism
+            else (
+                None
+                if self._sampling_seed is None
+                else self._sampling_seed + self._prediction_count
+            )
+        )
+        self._prediction_count += 1
+        if seed is not None:
+            torch.manual_seed(seed)
             if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(prediction_input.inference_seed)
+                torch.cuda.manual_seed_all(seed)
 
         self._validate_cameras(prediction_input.camera_images)
 
@@ -357,14 +457,82 @@ class Alpamayo2Model(BaseTrajectoryModel):
             "ego_history_xyz": ego_history_xyz,
             "ego_history_rot": ego_history_rot,
         }
-        model_inputs = helper.prepare_model_inputs(
-            data, self._model.config, self._model.tokenizer
-        )
+        instruction = self._navigation_instruction
+        if self._navigation_junction_xy is not None:
+            forward_m, distance_m = junction_offsets(
+                pose_local_to_rig_t0.as_se3(), self._navigation_junction_xy
+            )
+            instruction = junction_instruction(
+                self._navigation_maneuver, forward_m, distance_m
+            )
+            logger.info(
+                "Alpamayo2 junction %s: %.1f m ahead, %.1f m away",
+                self._navigation_maneuver,
+                forward_m,
+                distance_m,
+            )
+        if self._navigation_from_route:
+            if prediction_input.route is None:
+                raise ModelInputValidationError(
+                    "Alpamayo2Model navigation_from_route needs a submitted route; "
+                    "run with a route generator (e.g. RECORDED)."
+                )
+            # None (no usable waypoint) runs unconditioned, as Alpamayo 1.5 does.
+            instruction = route_to_nav_text(
+                route_in_rig_at_t0(
+                    prediction_input.route,
+                    prediction_input.ego_pose_history,
+                    pose_local_to_rig_t0,
+                )
+            )
+            logger.info("Alpamayo2 route navigation: %s", instruction)
+        use_cfg = instruction is not None and self._cfg_guidance_weight is not None
+        navigation_text = None
+        if instruction is None:
+            model_inputs = helper.prepare_model_inputs(
+                data, self._model.config, self._model.tokenizer
+            )
+        else:
+            navigation_text = instruction + (
+                f" | CFG w={self._cfg_guidance_weight:g}" if use_cfg else " | no CFG"
+            )
+            logger.info("Alpamayo2 navigation instruction: %s", navigation_text)
+            model_inputs = prepare_navigation_inputs(
+                data,
+                self._model.config,
+                self._model.tokenizer,
+                instruction,
+                unguided=use_cfg,
+            )
         model_inputs = helper.to_device(model_inputs, self._device)
 
-        pred_xyz, pred_rot, _logprob, extra = self._sample_trajectory_candidates(
-            model_inputs
-        )
+        sampling_started = time.perf_counter()
+        if use_cfg:
+            pred_xyz, pred_rot, _logprob, extra = self._sample_with_navigation_cfg(
+                model_inputs
+            )
+        else:
+            pred_xyz, pred_rot, _logprob, extra = self._sample_trajectory_candidates(
+                model_inputs
+            )
+        if cuda:
+            torch.cuda.synchronize(self._device)
+        metrics = {
+            "model": "alpamayo2",
+            "sampling_s": round(time.perf_counter() - sampling_started, 4),
+            "cfg_guidance_weight": self._cfg_guidance_weight if use_cfg else None,
+            "navigation_text": navigation_text,
+            "num_trajectory_samples": 1 if use_cfg else self._num_traj_samples,
+        }
+        if cuda:
+            metrics.update(
+                peak_allocated_gib=round(
+                    torch.cuda.max_memory_allocated(self._device) / 2**30, 3
+                ),
+                peak_reserved_gib=round(
+                    torch.cuda.max_memory_reserved(self._device) / 2**30, 3
+                ),
+            )
 
         # Candidates are in the rig frame at t0, shaped
         # [batch=1, num_traj_sets=1, K, T, ...] -> (K, T, ...).
@@ -390,11 +558,23 @@ class Alpamayo2Model(BaseTrajectoryModel):
             reasoning_text = str(extra["cot"][0, 0, select_ix])
             logger.info("Alpamayo2Model Chain-of-Causation: %s", reasoning_text)
 
+        metrics["predict_s"] = round(time.perf_counter() - started, 4)
+        logger.info(
+            "Alpamayo2 decision: predict %.2f s, sampling %.2f s, "
+            "peak allocated %s GiB, reserved %s GiB, CFG %s",
+            metrics["predict_s"],
+            metrics["sampling_s"],
+            metrics.get("peak_allocated_gib"),
+            metrics.get("peak_reserved_gib"),
+            metrics["cfg_guidance_weight"],
+        )
         return ModelPrediction(
             candidate_positions=candidate_positions,
             candidate_rotations=candidate_rotations,
             selected_index=select_ix,
             reasoning_text=reasoning_text,
+            navigation_text=navigation_text,
+            inference_metrics=metrics,
             model_t0_us=planning_t0_us,
             pose_local_to_rig_t0=pose_local_to_rig_t0,
             waypoint_timestamps_us=waypoint_timestamps_us,
@@ -405,6 +585,23 @@ class Alpamayo2Model(BaseTrajectoryModel):
                 pose_local_to_rig_t0,
             ),
         )
+
+    def _sample_with_navigation_cfg(
+        self, model_inputs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, np.ndarray]]:
+        """Sample one trajectory with expert navigation CFG on the model device."""
+        from ..alpamayo2_cfg import sample_with_navigation_cfg
+
+        with torch.no_grad(), torch.autocast(self._device.type, dtype=self.DTYPE):
+            return sample_with_navigation_cfg(
+                self._model,
+                model_inputs,
+                guidance_weight=self._cfg_guidance_weight,
+                top_p=self._top_p,
+                temperature=self._temperature,
+                max_generation_length=self.MAX_GENERATION_LENGTH,
+                diffusion_steps=self._diffusion_steps,
+            )
 
     def _sample_trajectory_candidates(
         self, model_inputs: dict[str, Any]

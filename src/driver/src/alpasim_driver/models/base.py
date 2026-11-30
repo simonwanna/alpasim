@@ -8,12 +8,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
-from alpasim_utils.geometry import Pose, Trajectory
 from PIL import Image
+
+if TYPE_CHECKING:
+    from alpasim_utils.geometry import Pose, Trajectory
 
 
 class DriveCommand(IntEnum):
@@ -81,6 +83,12 @@ class ModelPrediction:
     reasoning_text: str | None = (
         None  # optional text output (e.g. chain-of-causation reasoning)
     )
+    # Navigation conditioning applied to this prediction, if any, e.g.
+    # "Turn left in 35m | CFG w=3".
+    navigation_text: str | None = None
+    # Optional per-decision timing and resource figures, recorded by the
+    # driver in ``inference-metrics.jsonl``.
+    inference_metrics: dict[str, Any] | None = None
     # The returned plan in the local frame, fed back as
     # ``PredictionInput.previous_plan``.  Only set by models that select between
     # multiple sampled trajectories.
