@@ -1,0 +1,23 @@
+omegaconf==2.3.0
+torchmetrics==0.10.3
+lpips==0.1.4
+pytorch-msssim==1.0.0
+kornia==0.7.3
+viser==0.2.1
+nerfview==0.0.3
+opencv-python-headless==4.10.0.84
+scikit-image==0.24.0
+scikit-learn==1.5.2
+scipy==1.14.1
+pandas==2.2.3
+matplotlib==3.9.4
+trimesh==4.5.3
+transforms3d @ https://files.pythonhosted.org/packages/61/7a/f38385f1b2d5f54221baf1db3d6371dc6eef8041d95abff39576c694e9d9/transforms3d-0.4.2-py3-none-any.whl#sha256=1c70399d9e9473ecc23311fd947f727f7c69ed0b063244828c383aa1aefa5941
+pyquaternion==0.9.9
+joblib
+tqdm
+imageio
+imageio-ffmpeg
+iopath==0.1.10
+transformers==4.44.2
+huggingface-hub<1.0

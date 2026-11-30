@@ -9,6 +9,7 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 from alpasim_grpc.v0.logging_pb2 import RolloutMetadata
@@ -26,7 +27,9 @@ from alpasim_runtime.services.sensorsim_service import ImageFormat
 from alpasim_utils.geometry import Pose, Trajectory
 from alpasim_utils.scenario import AABB, Rig, TrafficObject, TrafficObjects
 from alpasim_utils.scene_data_source import SceneDataSource
-from trajdata.maps import VectorMap
+
+if TYPE_CHECKING:
+    from trajdata.maps import VectorMap
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +206,7 @@ class UnboundRollout:
     vehicle_config: VehicleConfig
 
     vector_map: VectorMap | None = None
+    route_waypoints_in_local: list[list[float]] | None = None
     follow_log: str | None = None
 
     # Actors filtered out from simulation but still present in USDZ; we keep
@@ -365,6 +369,7 @@ class UnboundRollout:
             pose_reporting_interval_us=simulation_config.pose_reporting_interval_us,
             route_generator_type=simulation_config.route_generator_type,
             route_start_offset_m=simulation_config.route_start_offset_m,
+            route_waypoints_in_local=simulation_config.route_waypoints_in_local,
             send_recording_ground_truth=simulation_config.send_recording_ground_truth,
             vehicle_config=vehicle,
             vector_map=vector_map,

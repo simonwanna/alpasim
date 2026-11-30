@@ -17,6 +17,7 @@ different implementations (LinearMPC, NonlinearMPC) to be chosen at runtime.
 import logging
 
 import numpy as np
+from alpasim_controller.dynamics import create_vehicle_model
 from alpasim_controller.mpc_controller import (
     ControllerConfig,
     ControllerInput,
@@ -44,6 +45,7 @@ class System:
         log_file: str,
         initial_state_grpc: common_pb2.StateAtTime,
         controller: MPCController,
+        vehicle_model: VehicleModel | None = None,
     ):
         """Initialize the System.
 
@@ -51,6 +53,7 @@ class System:
             log_file: Path to CSV log file
             initial_state_grpc: Initial vehicle state from gRPC
             controller: MPCController instance to use for control computation
+            vehicle_model: Optional simulated dynamics; default is the existing bicycle model.
         """
         self._timestamp_us = initial_state_grpc.timestamp_us
         self._reference_trajectory = None
@@ -60,15 +63,17 @@ class System:
             poses=[initial_pose],
         )
 
-        self._vehicle_model = VehicleModel(
-            initial_velocity=np.array(
-                [
-                    initial_state_grpc.state.linear_velocity.x,
-                    initial_state_grpc.state.linear_velocity.y,
-                ]
-            ),
-            initial_yaw_rate=initial_state_grpc.state.angular_velocity.z,
-        )
+        if vehicle_model is None:
+            vehicle_model = VehicleModel(
+                initial_velocity=np.array(
+                    [
+                        initial_state_grpc.state.linear_velocity.x,
+                        initial_state_grpc.state.linear_velocity.y,
+                    ]
+                ),
+                initial_yaw_rate=initial_state_grpc.state.angular_velocity.z,
+            )
+        self._vehicle_model = vehicle_model
         self._controller = controller
 
         self._log_file_handle = open(log_file, "w", encoding="utf-8")
@@ -243,7 +248,7 @@ class System:
         v_cg_y = state[4]  # Lateral velocity at CG
         yaw_rate = state[5]  # Angular velocity (yaw rate)
 
-        a_cg_x = accels[0]  # Longitudinal acceleration at CG (= state[7])
+        a_cg_x = accels[0]  # Model-reported longitudinal acceleration at CG
         a_cg_y = accels[1]  # Lateral acceleration at CG
         d_yaw_rate = accels[2]  # Angular acceleration
 
@@ -390,7 +395,7 @@ class System:
         else:
             self._log_file_handle.write("0.0,0.0,")
         self._log_file_handle.write(f"{self._vehicle_model.front_steering_angle},")
-        self._log_file_handle.write(f"{self._vehicle_model.state[7]},")
+        self._log_file_handle.write(f"{self._vehicle_model.accelerations[0]},")
         for i in range(2):
             self._log_file_handle.write(f"{self._first_reference_pose_rig.vec3[i]},")
         self._log_file_handle.write(f"{self._first_reference_pose_rig.yaw()}\n")
@@ -417,7 +422,8 @@ def create_system(
     Example:
         system = create_system("log.csv", initial_state, ControllerConfig())
     """
-    # Create vehicle model to get parameters for controller
+    # Keep the controller's prediction parameters independent of experimental
+    # simulated dynamics. Changing grip must not silently retune the controller.
     vehicle_model = VehicleModel(
         initial_velocity=np.array(
             [
@@ -428,16 +434,39 @@ def create_system(
         initial_yaw_rate=initial_state.state.angular_velocity.z,
     )
 
-    controller = mpc_controllers.create(
-        controller_config.mpc_implementation,
-        vehicle_params=vehicle_model.parameters,
-        gains=controller_config.gains,
-        n_horizon=controller_config.n_horizon,
-        dt_mpc=controller_config.dt_mpc,
-    )
+    if controller_config.scripted.enabled:
+        from alpasim_controller.scripted_controller import ScriptedController
+
+        controller = ScriptedController(
+            controller_config.scripted, controller_config.dt_mpc
+        )
+        logging.warning(
+            "SCRIPTED BRAKE/TURN: ignoring policy trajectory for actuator commands; "
+            "steering=%s rad, acceleration=%s m/s^2. Recorded warmup remains enforced by runtime.",
+            controller_config.scripted.steering_angle_rad,
+            controller_config.scripted.acceleration_mps2,
+        )
+    else:
+        controller = mpc_controllers.create(
+            controller_config.mpc_implementation,
+            vehicle_params=vehicle_model.parameters,
+            gains=controller_config.gains,
+            n_horizon=controller_config.n_horizon,
+            dt_mpc=controller_config.dt_mpc,
+        )
 
     return System(
         log_file=log_file,
         initial_state_grpc=initial_state,
         controller=controller,
+        vehicle_model=create_vehicle_model(
+            controller_config.dynamics,
+            initial_velocity=np.array(
+                [
+                    initial_state.state.linear_velocity.x,
+                    initial_state.state.linear_velocity.y,
+                ]
+            ),
+            initial_yaw_rate=initial_state.state.angular_velocity.z,
+        ),
     )

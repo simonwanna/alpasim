@@ -41,13 +41,32 @@ class ModelConfig:
     checkpoint_path: str = MISSING  # Path to model checkpoint (.pt/.pth)
     device: str = MISSING  # Device to run inference on (cuda/cpu)
     tokenizer_path: str | None = None  # Only required for VAM
-    # Weight for classifier-free guidance on the navigation instruction (A1.5
-    # only).  Unset leaves guidance to the checkpoint's diffusion config; a
-    # weight forces it on and blends the conditioned and unconditioned velocity
-    # fields, which costs a second forward pass (~60 GB VRAM) and needs an
-    # instruction to blend towards.
+    # Weight for classifier-free guidance on the navigation instruction.  A1.5:
+    # unset leaves guidance to the checkpoint's diffusion config; a weight
+    # forces it on and blends the conditioned and unconditioned velocity
+    # fields, which costs a second forward pass (~60 GB VRAM).  Alpamayo 2:
+    # unset means no CFG; a weight guides the expert on the same device and
+    # needs a navigation instruction or junction.
     cfg_guidance_weight: float | None = None
+    # Alpamayo 2 only: experimental fixed navigation text, repeated each
+    # prediction; it is not a scene-bound route or an enforced maneuver.
+    navigation_instruction: str | None = None
+    # Alpamayo 2 only, instead of fixed text: a junction point in the scene's
+    # local frame and the maneuver there (left, straight or right).  Each
+    # prediction words it with the current distance ("Turn left in 35m")
+    # until the junction is less than 5 m ahead, then runs unconditioned.
+    navigation_junction_xy: list[float] | None = None
+    navigation_maneuver: str | None = None
+    # Alpamayo 2 only, instead of fixed text or a junction: word the route the
+    # runtime submits ("Turn left in 20m", "Continue straight") at every
+    # prediction with Alpamayo 1.5's classifier (models/nav_text.py).  A
+    # prediction without a submitted route fails rather than running
+    # unconditioned.
+    navigation_from_route: bool = False
     force_determinism: bool = False  # Alpamayo models only
+    # Alpamayo 2 only: seed prediction k with sampling_seed + k, without
+    # deterministic kernels, so separate runs share sampling noise.
+    sampling_seed: int | None = None
     num_trajectory_samples: int = 1  # Alpamayo models only
     # Where camera JPEGs are decoded.  ``cuda`` leaves the frames on the
     # device, so the model's preprocessing resizes there too (Alpamayo models

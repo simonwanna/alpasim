@@ -1,0 +1,6 @@
+# Same equations as grip-normal.yaml; only the assumed grip changes.
+# This is not a validated rainfall-to-friction mapping.
+dynamics:
+  model: alpasim_controller.grip_vehicle_model:GripVehicleModel
+  parameters:
+    grip_coefficient: 0.3

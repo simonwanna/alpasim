@@ -1,0 +1,5 @@
+# muSync-GS vehicle in closed loop, snow-1 road (paper's surface model and Table S4 vehicle).
+dynamics:
+  model: alpasim_vehicle:MuSyncVehicleModel
+  parameters:
+    snow_mm_h: 1.0

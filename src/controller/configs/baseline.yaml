@@ -1,0 +1,4 @@
+# Same simulated vehicle dynamics as omitting --controller-config.
+dynamics:
+  model: alpasim_controller.vehicle_model:VehicleModel
+  parameters: {}

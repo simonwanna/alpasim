@@ -273,6 +273,7 @@ class TestSessionPlanHandoff:
         service = EgoDriverService.__new__(EgoDriverService)
         model = self._PlanningModel()
         service._model = model
+        service._cfg = SimpleNamespace(output_dir="")
         service._get_speed_and_acceleration = lambda session: (0.0, 0.0)
         service._prepare_camera_images = lambda session: {}
         session = SimpleNamespace(
